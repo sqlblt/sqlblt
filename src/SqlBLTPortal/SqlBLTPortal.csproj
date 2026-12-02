@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- SqlBLTPortal 20261130.1.2: one self-contained executable (ASP.NET Core minimal API, .NET 10) that connects
+       to the SqlBLT databases a user registers, runs the SqlBLT.portal_* procedures and serves the report page, the SqlBLT
+       reports modelled on the SQLBench Portal v5. The page is embedded from code\, and the description of the API from
+       openapi.json beside this file (written by ..\openapi\build-openapi.js). The report procedures are part of SqlBLT; the
+       application installs nothing and never changes a database. Publish: dotnet publish -c Release (bin\Release\net10.0\win-x64\publish\SqlBLTPortal.exe,
+       nothing else; copy it to ..\..\release). Under IIS the same executable runs out of process: the ASP.NET Core Module of the
+       Hosting Bundle starts it through ..\web.config, copied beside the exe into the site folder; there is no other publish form.
+       Packages: Negotiate = the Windows authentication of users on Kestrel (hosted); OpenIdConnect = the sign-in of users at an
+       identity provider (hosted, the section OpenIdConnect of appsettings.json); JwtBearer = the access token of a program that
+       calls the API there; WindowsServices = runs as a Windows service;
+       ProtectedData = the DPAPI protection of the direct app's registrations file and of a remembered SQL login password. -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>SqlBLTPortal</AssemblyName>
+    <RootNamespace>SqlBLTPortal</RootNamespace>
+    <InformationalVersion>20261130.1.2</InformationalVersion>
+    <Product>SqlBLTPortal</Product>
+    <Description>SqlBLT Portal report: the SqlBLT blocking reports modelled on the SQLBench Portal v5</Description>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishTrimmed>false</PublishTrimmed>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
+    <IsTransformWebConfigDisabled>true</IsTransformWebConfigDisabled>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.14" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.Negotiate" Version="10.0.14" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="10.0.14" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="7.1.1" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.14" />
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />   <!-- lifts the 9.0.18 that SqlClient brings, which carries advisories -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.14" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\SqlBLTPortal-page.html" LogicalName="page.html" />
+    <Content Remove="openapi.json" />   <!-- embedded only: the publish folder holds the executable and nothing else -->
+    <EmbeddedResource Include="openapi.json" LogicalName="openapi.json" />
+  </ItemGroup>
+
+</Project>

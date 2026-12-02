@@ -1,0 +1,2153 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "SqlBLT API",
+  "version": "v1",
+  "summary": "Reads what SqlBLT logs in a SQL Server database: the blocked requests, the top blockers and the long running requests, with their statements, query plans, the warnings of the query optimizer in those plans and SQL Server's missing index recommendations, and the performance metrics of the instance.",
+  "description": "SqlBLT logs, in a database of a SQL Server instance, the requests that are blocked (B), the top blockers (T: the head of a blocking chain) and the long running requests that are not involved in blocking (L), with their statements, their query plans and the missing index recommendations that SQL Server holds for their queries. It samples the instance at every poll (installed by default, every 10 seconds, but configurable by changing the collection SQLAgent Job schedule), aggregates the samples by minute, hour and day, and samples performance metrics of the instance. This API reads that data, for the SqlBLT Portal and for any other program. It changes no database and runs no statement that a caller supplies.\n\nHOW TO CALL\n1. POST connect with the server name and the authentication. The answer holds the id of the connection to the instance.\n2. GET databases?id=<that id>. The databases with sqlblt true hold SqlBLT.\n3. POST open?id=<that id>&database=<name>. The answer holds the id of the open database, and from and to: the first and last poll the capture holds. Choose the range of a report within them.\n4. With the id of the open database: report (the TopX report: the top statements, or other groups, of any of the roles B, T and L, ranked by wait, elapsed time or child wait, with SQL Server's missing index recommendations for its statements), hierarchies (the Timeline report: the top blockers and the requests blocked under them, with the missing index recommendations for their queries), warnings (the warnings of the query optimizer in the plans of the range), names (the values a filter takes), statement, request, text, plan, metrics, state.\n5. POST close and POST disconnect when done.\nThe parameter id names the connection to the instance in databases, open and disconnect, and the open database in every other operation.\n\nWHAT THE DATA ANSWERS, AND HOW. An analysis of a database covers all three roles, the missing index recommendations and the warnings of the query optimizer; each question below is one call or a few.\n- Which blocking cost most, and how it unfolded: hierarchies over the range; then request with the top_request_id of a lane, for the top blocker poll by poll (see the term idle top blocker).\n- What was blocked: report with blt \"B\" (measure wait), split by statement, and by database, wait type or resource type.\n- Who causes the blocking: report with blt \"T\" and measure \"child\", split by statement, and by application, host or login.\n- Which requests run long without being involved in blocking: report with blt \"L\" and measure \"elapsed\", split by statement, and by application, database, host or login.\n- Which statements SQL Server recommends an index for: the result set missing_indexes of every report split by statement, whatever its roles (run one with blt \"L\" for the long running statements), and of hierarchies for the blocked requests and the top blockers. Read it whenever it is returned.\n- Which columns have no statistics, which conversions keep SQL Server from an index seek, which filtered indexes a parameterised statement cannot use, and which statements join without a join predicate: warnings over the range, for every plan captured; the result set qplan_attributes of a report split by statement, and of hierarchies, gives the same for the statements and requests of that report. Read it whenever it is returned.\n- When it happens: series of report gives the measure of each row per time bucket, and totals the whole range; grain \"day\" shows the trend over days, grain \"hour\" with hours and weekdays the pattern over the day and the week.\n- One statement or one request in detail: statement, request, text, plan.\n- The load of the instance at the same time: metrics.\n\nWHAT IS LOGGED. At each poll SqlBLT keeps a blocking hierarchy (its top blocker, T, and the requests blocked under it, B) when one of its blocked requests has waited longer than the setting WaitTimeFilterMS of SqlBLT.Collect (installed: 10 milliseconds). It logs as long running (L) every other request of a user session that started more than WaitTimeFilterMS before the poll, except those of SqlBLT itself and those that wait by design (WAITFOR, Service Broker, Extended Events, SQL Server Profiler, Database Mail, the resource monitor). The setting is a row of SqlBLT.config_setting and may differ from one installation to another. A request that is none of these at any poll leaves no row: the absence of a program or of a statement from the data is not evidence that it did not run.\n\nAUTHENTICATION. GET version tells the mode of a server once the caller is authenticated; which of the three applies is a property of the installation.\n- The direct app (the executable started by a user on the user's own computer; version.auth is empty): every call carries the header Authorization: Bearer <key>, the key of the direct app. The user copies it from the API window of the Portal's page.\n- A server hosted with Windows authentication (version.auth is windows): HTTP Negotiate (Kerberos or NTLM) as the Windows account the program runs under. On a published server (version.published true) a POST also carries the header Origin with the public address of the server.\n- A server hosted with OpenID Connect (version.auth is oidc): Authorization: Bearer <access token>, an access token of the customer's identity provider issued for the audience of this API. At most 4 requests of one caller run at a time; a request above that is answered 429.\n\nWHAT A CALLER MAY READ is decided by SQL Server, by the account of the connection: with auth sql the SQL login the caller supplies, with auth windows the Windows account of the caller, with auth service the account of the server. The account needs membership of the database role SqlBLT_Reader in the database.\n\nRESULTS. Every result set of a report is an object {\"cols\": [...], \"rows\": [[...], ...]}: cols names the columns, and each row is an array of values in that order. Times are those of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone. Two instances may run on different clocks and time zones: align their times before comparing those of two databases. null stands for no value.\n\nERRORS. An error is answered with an HTTP status of 400 or above and {\"error\": \"<message>\"}. 401 with the error \"not connected\" means that the server no longer holds the connection of the id: connect and open again, then repeat the call.\n\nTERMS\n- request: one request of a session, identified by request_id and shown as \"<session id> @ <start of the request>\".\n- statement: a statement text, identified by sqltextid. SqlBLT stores it as a template, with its literals replaced, where it parsed the statement.\n- sample: the row SqlBLT logs for a request at one poll. poll window: the time since the previous poll.\n- leading text (text_leading): the first 2,048 characters of the text of a statement, so the whole text of a shorter one; text returns the whole text.\n- wait: the wait of a request within the poll windows. child wait: the wait of the requests that a request blocks, directly or through other blocked requests. A top blocker with a large child wait is the cause of much blocking.\n- idle top blocker: a top blocker whose session holds locks in an open transaction while it waits for its client: in the samples of request, session_status sleeping, command AWAITING COMMAND and open_trans 1 or more. Its statement is the last one the session ran, not necessarily the one that took the locks; the blocking lasts as long as the application keeps the transaction open.\n- missing index recommendation: an index that SQL Server itself recommends for a query (the missing index views, or the MissingIndexes element of the query plan), stored by SqlBLT with the statement. Its figures are SQL Server's estimates.\n- warning of the query optimizer: what SQL Server records in the compiled plan of a statement when it finds a cause of a poor plan. PlanAffectingConvert: a type conversion affected the plan (convert_issue Seek Plan: it kept SQL Server from an index seek; the usual cause is a parameter or column of another data type). ColumnsWithNoStatistics: the optimizer had no statistics for a column and guessed. UnmatchedIndexes: a filtered index exists that the statement cannot use because it is parameterised. NoJoinPredicate: a join has no join predicate.\n- plan attributes (qplan_attributes): what SqlBLT logs of a query plan besides its shape: those warnings, and whether the plan is forced (use_plan), its plan guide, why it is serial, its cardinality estimation model and why its optimization ended early. One plan may have several combinations of them over time."
+ },
+ "servers": [{"url":"/api/v1","description":"On the server that serves this description."}],
+ "security": [{"bearer":[]},{"negotiate":[]}],
+ "tags": [{"name":"connection","description":"The server, an instance and a database."},{"name":"reports","description":"The data of an open database."}],
+ "paths": {
+  "/version": {
+   "get": {
+    "operationId": "version",
+    "tags": ["connection"],
+    "summary": "The server: its versions, its mode and the caller.",
+    "responses": {
+     "200": {"description":"The server.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Version"}}}},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/service": {
+   "get": {
+    "operationId": "service",
+    "tags": ["connection"],
+    "summary": "The service connections of the server.",
+    "description": "The instances the server lists for every caller. Connect one with auth service and its server name.",
+    "responses": {
+     "200": {
+      "description": "The service connections.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "key": {"type":"string"},
+           "name": {"type":"string","description":"The name the server gives the instance."},
+           "server": {"type":"string","description":"The server name to connect."},
+           "auth": {"type":"string","const":"service"}
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/connect": {
+   "post": {
+    "operationId": "connect",
+    "tags": ["connection"],
+    "summary": "Connects a SQL Server instance.",
+    "description": "The credential is sent once, here: the calls that follow carry the id of the connection. The connection belongs to the caller who opened it.",
+    "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ConnectRequest"}}}},
+    "responses": {
+     "200": {
+      "description": "Connected.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": ["id","server"],
+         "properties": {
+          "id": {"type":"string","description":"The id of the connection to the instance: for databases, open and disconnect."},
+          "app": {"type":"string","description":"The version of the server."},
+          "server": {"type":"string","description":"The name of the instance (@@servername)."},
+          "remembered": {"type":"string","description":"With remember true: the password, sealed by the server, for the caller to keep and send as remembered."}
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "Not connected: the message says why. credential true: SQL Server refused the login or its password.",
+      "content": {"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}
+     },
+     "401": {"$ref":"#/components/responses/Unauthorized"},
+     "429": {
+      "description": "Too many SQL logins of the caller were refused: the message says when the next attempt can be made.",
+      "content": {"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}
+     }
+    }
+   }
+  },
+  "/databases": {
+   "get": {
+    "operationId": "databases",
+    "tags": ["connection"],
+    "summary": "The databases of a connected instance.",
+    "parameters": [{"name":"id","in":"query","required":true,"description":"The id of the connection to the instance, as connect returned it.","schema":{"type":"string"}}],
+    "responses": {
+     "200": {
+      "description": "The databases the account of the connection can see.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "databases": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "name": {"type":"string"},
+             "sqlblt": {"type":["boolean","null"],"description":"The database holds SqlBLT; null where that cannot be seen (Azure SQL Database)."},
+             "access": {"type":"boolean","description":"The account of the connection can use the database."}
+            }
+           }
+          },
+          "error": {"type":"string","description":"Why the list is empty, when the databases could not be listed."}
+         }
+        }
+       }
+      }
+     },
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/open": {
+   "post": {
+    "operationId": "open",
+    "tags": ["connection"],
+    "summary": "Opens a database of a connected instance.",
+    "parameters": [
+     {"name":"id","in":"query","required":true,"description":"The id of the connection to the instance, as connect returned it.","schema":{"type":"string"}},
+     {"name":"database","in":"query","required":true,"description":"The name of the database.","schema":{"type":"string"}}
+    ],
+    "responses": {
+     "200": {
+      "description": "The database is open.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "allOf": [{"$ref":"#/components/schemas/State"}],
+         "type": "object",
+         "required": ["id","database"],
+         "properties": {"id":{"type":"string","description":"The id of the open database: for the reports, state and close."}}
+        }
+       }
+      }
+     },
+     "400": {"$ref":"#/components/responses/BadRequest"},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/state": {
+   "get": {
+    "operationId": "state",
+    "tags": ["connection"],
+    "summary": "The state of an open database, read again.",
+    "description": "The range of the capture moves while SqlBLT collects: read it again before a report over the latest time.",
+    "parameters": [{"name":"id","in":"query","required":true,"description":"The id of the open database, as open returned it.","schema":{"type":"string"}}],
+    "responses": {
+     "200": {"description":"The state.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/State"}}}},
+     "400": {"$ref":"#/components/responses/BadRequest"},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/close": {
+   "post": {
+    "operationId": "close",
+    "tags": ["connection"],
+    "summary": "Closes an open database.",
+    "parameters": [{"name":"id","in":"query","required":true,"description":"The id of the open database, as open returned it.","schema":{"type":"string"}}],
+    "responses": {
+     "200": {"description":"Closed.","content":{"application/json":{"schema":{"type":"object","properties":{"closed":{"type":"boolean"}}}}}},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/disconnect": {
+   "post": {
+    "operationId": "disconnect",
+    "tags": ["connection"],
+    "summary": "Disconnects an instance and closes its open databases.",
+    "parameters": [{"name":"id","in":"query","required":true,"description":"The id of the connection to the instance, as connect returned it.","schema":{"type":"string"}}],
+    "responses": {
+     "200": {
+      "description": "Disconnected.",
+      "content": {
+       "application/json": {"schema":{"type":"object","properties":{"disconnected":{"type":"boolean"},"closed":{"type":"integer","description":"The open databases that were closed."}}}}
+      }
+     },
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/names": {
+   "get": {
+    "operationId": "names",
+    "tags": ["reports"],
+    "summary": "The values a filter takes, in a range.",
+    "description": "The databases, applications, hosts, logins, wait types and resource types seen in the range, each with its id. A filter of report or hierarchies takes those ids.",
+    "parameters": [
+     {"name":"id","in":"query","required":true,"description":"The id of the open database, as open returned it.","schema":{"type":"string"}},
+     {
+      "name": "from",
+      "in": "query",
+      "description": "The start of the range; without it the first hour of the aggregates. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "schema": {"type":"string"}
+     },
+     {
+      "name": "to",
+      "in": "query",
+      "description": "The end of the range; without it the last hour of the aggregates. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "schema": {"type":"string"}
+     }
+    ],
+    "responses": {
+     "200": {"description":"The values.","content":{"application/json":{"schema":{"type":"object","properties":{"names":{"$ref":"#/components/schemas/Names"}}}}}},
+     "400": {"$ref":"#/components/responses/BadRequest"},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/report": {
+   "post": {
+    "operationId": "report",
+    "tags": ["reports"],
+    "summary": "The TopX report: the top statements, or other groups, by wait, elapsed time or child wait, with their missing index recommendations.",
+    "description": "The requests of the range are filtered, grouped by the dimensions split on, and ranked by the measure. With only from and to given, it returns the top 10 pairs of statement and role by total wait; the long running requests wait little, so rank them apart (blt \"L\", measure \"elapsed\"). The report reads whole time buckets of the grain: every bucket that begins at or after the start of the bucket that holds from, and at or before to. A range that is to be exact begins and ends on bucket boundaries; the grain minute comes closest. The report reads the aggregates, which trail the capture by up to the interval of the aggregation (installed by default, every 10 minutes, but configurable by changing the aggregation SQLAgent Job schedule): what was captured after aggregated_to of state is not in the report yet.",
+    "parameters": [{"name":"id","in":"query","required":true,"description":"The id of the open database, as open returned it.","schema":{"type":"string"}}],
+    "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ReportRequest"}}}},
+    "responses": {
+     "200": {
+      "description": "The report.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": ["rows","series","totals"],
+         "properties": {
+          "rows": {"$ref":"#/components/schemas/TopXRows"},
+          "series": {"$ref":"#/components/schemas/TopXSeries"},
+          "totals": {"$ref":"#/components/schemas/TopXTotals"},
+          "missing_indexes": {"$ref":"#/components/schemas/TopXMissingIndexes"},
+          "qplan_attributes": {"$ref":"#/components/schemas/TopXQPlanAttributes"},
+          "meta": {"$ref":"#/components/schemas/Meta"}
+         }
+        }
+       }
+      }
+     },
+     "400": {"$ref":"#/components/responses/BadRequest"},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/hierarchies": {
+   "post": {
+    "operationId": "hierarchies",
+    "tags": ["reports"],
+    "summary": "The Timeline report: the top blockers and the requests blocked under them.",
+    "description": "The top blockers of the range, ranked by their child wait, each with the blocking hierarchy beneath it. Read from the samples themselves, between the first and the last poll that open and state return as from and to: it has no lag, and reaches back as far as SqlBLT retains the samples. The range is applied exactly, poll by poll. The filters apply to the top blockers.",
+    "parameters": [{"name":"id","in":"query","required":true,"description":"The id of the open database, as open returned it.","schema":{"type":"string"}}],
+    "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/HierarchiesRequest"}}}},
+    "responses": {
+     "200": {
+      "description": "The report.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": ["lanes","segments","totals"],
+         "properties": {
+          "lanes": {"$ref":"#/components/schemas/TimelineLanes"},
+          "segments": {"$ref":"#/components/schemas/TimelineSegments"},
+          "totals": {"$ref":"#/components/schemas/TimelineTotals"},
+          "missing_indexes": {"$ref":"#/components/schemas/TimelineMissingIndexes"},
+          "qplan_attributes": {"$ref":"#/components/schemas/TimelineQPlanAttributes"},
+          "meta": {"$ref":"#/components/schemas/Meta"}
+         }
+        }
+       }
+      }
+     },
+     "400": {"$ref":"#/components/responses/BadRequest"},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/warnings": {
+   "get": {
+    "operationId": "warnings",
+    "tags": ["reports"],
+    "summary": "The warnings of the query optimizer in the plans of the requests captured: columns without statistics, conversions that affect a plan, filtered indexes that cannot be used, joins without a join predicate.",
+    "description": "Every warning found within the range, whatever the role of the request, with the object it names and the number of statements and plans it was found with; then the statements of each warning. Read from what SqlBLT stored at the polls: it has no lag. A database whose SqlBLT does not provide the report is answered 400.",
+    "parameters": [
+     {"name":"id","in":"query","required":true,"description":"The id of the open database, as open returned it.","schema":{"type":"string"}},
+     {
+      "name": "from",
+      "in": "query",
+      "required": true,
+      "description": "The start of the range. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "schema": {"type":"string"}
+     },
+     {
+      "name": "to",
+      "in": "query",
+      "required": true,
+      "description": "The end of the range. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "schema": {"type":"string"}
+     },
+     {"name":"top","in":"query","description":"The most rows of statements to return.","schema":{"type":"integer","default":1000}}
+    ],
+    "responses": {
+     "200": {
+      "description": "The warnings.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": ["warnings","statements"],
+         "properties": {"warnings":{"$ref":"#/components/schemas/Warnings"},"statements":{"$ref":"#/components/schemas/WarningStatements"}}
+        }
+       }
+      }
+     },
+     "400": {"$ref":"#/components/responses/BadRequest"},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/statement": {
+   "get": {
+    "operationId": "statement",
+    "tags": ["reports"],
+    "summary": "One statement: its text, its totals and the requests that ran it.",
+    "parameters": [
+     {"name":"id","in":"query","required":true,"description":"The id of the open database, as open returned it.","schema":{"type":"string"}},
+     {"name":"sqltextid","in":"query","required":true,"description":"The statement.","schema":{"type":"integer"}},
+     {
+      "name": "from",
+      "in": "query",
+      "description": "The start of the range; without it the first hour of the aggregates. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "schema": {"type":"string"}
+     },
+     {
+      "name": "to",
+      "in": "query",
+      "description": "The end of the range; without it the last hour of the aggregates. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "schema": {"type":"string"}
+     },
+     {"name":"top","in":"query","description":"The most requests to return.","schema":{"type":"integer","default":200}}
+    ],
+    "responses": {
+     "200": {
+      "description": "The statement.",
+      "content": {
+       "application/json": {"schema":{"type":"object","properties":{"statement":{"$ref":"#/components/schemas/Statement"},"requests":{"$ref":"#/components/schemas/StatementRequests"}}}}
+      }
+     },
+     "400": {"$ref":"#/components/responses/BadRequest"},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/request": {
+   "get": {
+    "operationId": "request",
+    "tags": ["reports"],
+    "summary": "One request: its statement, its roles and its samples poll by poll.",
+    "parameters": [
+     {"name":"id","in":"query","required":true,"description":"The id of the open database, as open returned it.","schema":{"type":"string"}},
+     {"name":"requestId","in":"query","required":true,"description":"The request.","schema":{"type":"integer"}},
+     {"name":"maxSamples","in":"query","description":"The most samples to return.","schema":{"type":"integer","default":2000}}
+    ],
+    "responses": {
+     "200": {
+      "description": "The request.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {"request":{"$ref":"#/components/schemas/Request"},"roles":{"$ref":"#/components/schemas/RequestRoles"},"samples":{"$ref":"#/components/schemas/RequestSamples"}}
+        }
+       }
+      }
+     },
+     "400": {"$ref":"#/components/responses/BadRequest"},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/text": {
+   "get": {
+    "operationId": "text",
+    "tags": ["reports"],
+    "summary": "The text of a statement.",
+    "parameters": [
+     {"name":"id","in":"query","required":true,"description":"The id of the open database, as open returned it.","schema":{"type":"string"}},
+     {"name":"sqltextid","in":"query","required":true,"description":"The statement.","schema":{"type":"integer"}}
+    ],
+    "responses": {
+     "200": {"description":"The text.","content":{"application/json":{"schema":{"type":"object","properties":{"text":{"$ref":"#/components/schemas/Text"}}}}}},
+     "400": {"$ref":"#/components/responses/BadRequest"},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/plan": {
+   "get": {
+    "operationId": "plan",
+    "tags": ["reports"],
+    "summary": "A query plan, as showplan XML.",
+    "parameters": [
+     {"name":"id","in":"query","required":true,"description":"The id of the open database, as open returned it.","schema":{"type":"string"}},
+     {"name":"qplanid","in":"query","required":true,"description":"The query plan: qplanid_last of request, or qplanid of a sample.","schema":{"type":"integer"}}
+    ],
+    "responses": {
+     "200": {"description":"The plan.","content":{"application/json":{"schema":{"type":"object","properties":{"plan":{"$ref":"#/components/schemas/Plan"}}}}}},
+     "400": {"$ref":"#/components/responses/BadRequest"},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  },
+  "/metrics": {
+   "post": {
+    "operationId": "metrics",
+    "tags": ["reports"],
+    "summary": "The metrics of the instance: their dictionary, and the series of the metrics asked for.",
+    "description": "Without keys the answer holds the dictionary and the scopes only: read them first, then ask for series by key.",
+    "parameters": [{"name":"id","in":"query","required":true,"description":"The id of the open database, as open returned it.","schema":{"type":"string"}}],
+    "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/MetricsRequest"}}}},
+    "responses": {
+     "200": {
+      "description": "The metrics.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "metrics": {"$ref":"#/components/schemas/Metrics"},
+          "scopes": {"$ref":"#/components/schemas/MetricScopes"},
+          "series": {"$ref":"#/components/schemas/MetricSeries"},
+          "meta": {"$ref":"#/components/schemas/Meta"}
+         }
+        }
+       }
+      }
+     },
+     "400": {"$ref":"#/components/responses/BadRequest"},
+     "401": {"$ref":"#/components/responses/Unauthorized"}
+    }
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "bearer": {
+    "type": "http",
+    "scheme": "bearer",
+    "description": "The direct app: the key of the direct app. A server hosted with OpenID Connect: an access token of the identity provider."
+   },
+   "negotiate": {"type":"http","scheme":"negotiate","description":"A server hosted with Windows authentication: Kerberos or NTLM as the Windows account of the caller."}
+  },
+  "responses": {
+   "BadRequest": {
+    "description": "The request could not be carried out: the message says why (a parameter, a refused login, an error of SQL Server).",
+    "content": {"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}
+   },
+   "Unauthorized": {
+    "description": "Not authenticated, or the connection is not held any more. error is \"not connected\" when the server no longer holds the connection of the id (not used for 240 minutes, or the server was restarted): connect and open again, then repeat the call.",
+    "content": {"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}
+   }
+  },
+  "schemas": {
+   "State": {
+    "type": "object",
+    "description": "The state of an open database.",
+    "properties": {
+     "app": {"type":"string","description":"The version of the server."},
+     "database": {"type":"string","description":"The database."},
+     "server": {"type":"string","description":"The name of the SQL Server instance (@@servername)."},
+     "polls": {"type":"integer","description":"The polls the capture holds."},
+     "versions": {"type":"string","description":"The SqlBLT versions that collected the polls held."},
+     "from": {
+      "type": ["string","null"],
+      "description": "The first poll the capture holds. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "to": {
+      "type": ["string","null"],
+      "description": "The last poll the capture holds. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "procedures": {"type":"integer","description":"The report procedures the database holds."},
+     "proc_version": {"type":["string","null"],"description":"The version of the report procedures of the database."},
+     "script_version": {"type":"string","description":"The SqlBLT version whose report procedures the server needs."},
+     "sqlblt_version": {"type":["string","null"],"description":"The SqlBLT version installed in the database."},
+     "sqlblt_required": {"type":"string","description":"The SqlBLT version from which the reports are complete."},
+     "aggregation": {"type":"boolean","description":"The database holds the aggregates the TopX report reads."},
+     "agg_from": {
+      "type": ["string","null"],
+      "description": "The first hour the aggregates hold. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "agg_to": {
+      "type": ["string","null"],
+      "description": "The last hour the aggregates hold. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "aggregated_to": {
+      "type": ["string","null"],
+      "description": "The last poll the aggregation has processed: the TopX report reads up to it. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "requests": {"type":"integer","description":"The requests the capture has catalogued."},
+     "rows_hour": {"type":"integer","description":"The rows of the hour aggregate."}
+    }
+   },
+   "Meta": {
+    "type": "object",
+    "description": "About the call.",
+    "properties": {
+     "query_ms": {"type":"integer","description":"The milliseconds SQL Server took."},
+     "from": {
+      "type": "string",
+      "description": "report and hierarchies: the start of the range as sent. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "to": {
+      "type": "string",
+      "description": "report and hierarchies: the end of the range as sent; a to without milliseconds is taken to the end of its second (.997). A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "server": {"type":"string","description":"report and hierarchies: the name of the instance."},
+     "database": {"type":"string","description":"report and hierarchies: the database."},
+     "generated": {"type":"string","description":"report and hierarchies: when the server answered, by its own clock."},
+     "grain": {"type":"string","description":"metrics only: the grain used."}
+    }
+   },
+   "Names": {
+    "type": "object",
+    "description": "The values of the filter dimensions seen in the range, with the requests and samples of each.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {"type":"array","description":"The names of the columns, in the order of the values of a row.","const":["kind","id","name","requests","samples"]},
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"kind","type":"string","description":"The dimension: blt, database, application, host, login, wait_type or resource_type."},
+        {
+         "title": "id",
+         "type": "integer",
+         "description": "The id of the value: what a filter of report or hierarchies takes. For blt: 1 Blocked, 2 Top Blockers, 3 Long Running (the parameter blt of report takes the letters B, T and L instead)."
+        },
+        {"title":"name","type":"string","description":"The value: a database, an application, a host, a login, a wait type or a resource type; (none) for an unknown value."},
+        {"title":"requests","type":"integer","description":"The distinct requests with that value in the range."},
+        {"title":"samples","type":"integer","description":"The samples: the rows SqlBLT logged for the requests at its polls."}
+       ],
+       "minItems": 5,
+       "maxItems": 5
+      }
+     }
+    }
+   },
+   "TopXRows": {
+    "type": "object",
+    "description": "The TopX report: the top rows, ordered by the aggregate chosen.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": [
+       "rank",
+       "sqltextid",
+       "text_leading",
+       "blt",
+       "blt_name",
+       "database_id",
+       "database",
+       "application_id",
+       "application",
+       "host_id",
+       "host",
+       "login_id",
+       "login",
+       "wait_type_id",
+       "wait_type",
+       "resource_type_id",
+       "resource_type",
+       "requests",
+       "statements",
+       "buckets",
+       "samples",
+       "observed_s",
+       "total",
+       "avg",
+       "min",
+       "max",
+       "wait_ms",
+       "wait_ms_max",
+       "elapsed_ms_max",
+       "child_wait_ms",
+       "child_wait_ms_max",
+       "cpu_ms",
+       "logical_reads"
+      ]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"rank","type":"integer","description":"The rank of the row: 1 is the first."},
+        {
+         "title": "sqltextid",
+         "type": "integer",
+         "description": "The statement of the row, for text and statement; -1 when the report is not split by statement, or when the statement of the requests is not known."
+        },
+        {"title":"text_leading","type":["string","null"],"description":"The leading text of the statement."},
+        {"title":"blt","type":"string","description":"The role: B blocked, T top blocker (the head of a blocking chain), L long running; - when the report is not split by role."},
+        {"title":"blt_name","type":["string","null"],"description":"Blocked, Top Blockers or Long Running."},
+        {"title":"database_id","type":"integer","description":"The id of the database; -1 when the report is not split by database, or when the value is not known."},
+        {"title":"database","type":["string","null"],"description":"The database of the requests."},
+        {"title":"application_id","type":"integer","description":"The id of the application; -1 when the report is not split by application, or when the value is not known."},
+        {"title":"application","type":["string","null"],"description":"The application (program name) of the sessions."},
+        {"title":"host_id","type":"integer","description":"The id of the host; -1 when the report is not split by host, or when the value is not known."},
+        {"title":"host","type":["string","null"],"description":"The host of the sessions."},
+        {"title":"login_id","type":"integer","description":"The id of the login; -1 when the report is not split by login, or when the value is not known."},
+        {"title":"login","type":["string","null"],"description":"The login of the sessions."},
+        {"title":"wait_type_id","type":"integer","description":"The id of the wait type; -1 when the report is not split by wait type, or when the value is not known."},
+        {"title":"wait_type","type":["string","null"],"description":"The wait type."},
+        {
+         "title": "resource_type_id",
+         "type": "integer",
+         "description": "The id of the resource type; -1 when the report is not split by resource type, or when the value is not known."
+        },
+        {"title":"resource_type","type":["string","null"],"description":"The type of the resource waited for."},
+        {"title":"requests","type":"integer","description":"The requests of the row. A request that ran several statements of the row counts once for each of them."},
+        {"title":"statements","type":"integer","description":"The distinct statements of the row."},
+        {"title":"buckets","type":"integer","description":"The time buckets of the grain in which the row has samples."},
+        {"title":"samples","type":"integer","description":"The samples: the rows SqlBLT logged for the requests at its polls."},
+        {"title":"observed_s","type":"integer","description":"The time the requests were observed: the sum of the gaps between the polls of their samples, in seconds."},
+        {"title":"total","type":"number","description":"The measure chosen, summed over the requests of the row, in milliseconds."},
+        {"title":"avg","type":"number","description":"The average of the measure per request of the row, in milliseconds."},
+        {"title":"min","type":"number","description":"The least total of the measure of one request of the row, in milliseconds."},
+        {"title":"max","type":"number","description":"The greatest total of the measure of one request of the row, in milliseconds."},
+        {"title":"wait_ms","type":"integer","description":"The wait of the requests within the poll windows, in milliseconds."},
+        {"title":"wait_ms_max","type":"integer","description":"The largest wait time of a request that was sampled, in milliseconds."},
+        {"title":"elapsed_ms_max","type":"integer","description":"The largest elapsed time of a request that was sampled, in milliseconds."},
+        {
+         "title": "child_wait_ms",
+         "type": "integer",
+         "description": "The child wait: the wait, within the poll windows, of the requests blocked under these requests, directly or through other blocked requests, in milliseconds."
+        },
+        {"title":"child_wait_ms_max","type":"integer","description":"The largest child wait sampled at one poll, in milliseconds."},
+        {"title":"cpu_ms","type":"integer","description":"The CPU time the requests used within the poll windows, in milliseconds."},
+        {"title":"logical_reads","type":"integer","description":"The logical reads of the requests within the poll windows."}
+       ],
+       "minItems": 33,
+       "maxItems": 33
+      }
+     }
+    }
+   },
+   "TopXSeries": {
+    "type": "object",
+    "description": "The measure of each top row per time bucket: the series of the chart.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {"type":"array","description":"The names of the columns, in the order of the values of a row.","const":["rank","agg_time","value","samples"]},
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"rank","type":"integer","description":"The rank of the row in rows."},
+        {"title":"agg_time","type":"string","description":"The start of the time bucket.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {"title":"value","type":"number","description":"The measure chosen in that bucket, in milliseconds."},
+        {"title":"samples","type":"integer","description":"The samples: the rows SqlBLT logged for the requests at its polls."}
+       ],
+       "minItems": 4,
+       "maxItems": 4
+      }
+     }
+    }
+   },
+   "TopXTotals": {
+    "type": "object",
+    "description": "One row: the totals of every row that passed the filters, not only of the top rows.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": ["requests","statements","samples","buckets","total","observed_s","wait_ms","child_wait_ms","first_bucket","last_bucket","rows_","grain","measure"]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"requests","type":"integer","description":"The distinct requests."},
+        {"title":"statements","type":"integer","description":"The distinct statements."},
+        {"title":"samples","type":["integer","null"],"description":"The samples."},
+        {"title":"buckets","type":"integer","description":"The time buckets with samples."},
+        {"title":"total","type":["number","null"],"description":"The measure chosen, summed, in milliseconds."},
+        {"title":"observed_s","type":["integer","null"],"description":"The time observed, in seconds."},
+        {"title":"wait_ms","type":["integer","null"],"description":"The wait within the poll windows, in milliseconds."},
+        {"title":"child_wait_ms","type":["integer","null"],"description":"The child wait within the poll windows, in milliseconds."},
+        {"title":"first_bucket","type":["string","null"],"description":"The first time bucket with samples.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {"title":"last_bucket","type":["string","null"],"description":"The last time bucket with samples.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {"title":"rows_","type":"integer","description":"The number of rows the report holds before the top is taken."},
+        {"title":"grain","type":"string","description":"The grain of the report: minute, hour or day."},
+        {"title":"measure","type":"string","description":"The measure of the report: wait, elapsed or child."}
+       ],
+       "minItems": 13,
+       "maxItems": 13
+      }
+     }
+    }
+   },
+   "TopXMissingIndexes": {
+    "type": "object",
+    "description": "The missing index recommendations of SQL Server for the statements of the top rows, whatever the roles of the report: those whose time from first_seen to last_seen overlaps the range. Ordered by statement, then by avg_user_impact, the greatest first. Empty unless the report is split by statement (split.statement true). For the long running statements (role L) this is the only source of the recommendations: hierarchies holds blocked requests and top blockers only. Absent where the SqlBLT of the database does not store them; SqlBLT stores them only with the setting CaptureMissingIndexes of SqlBLT.Collect at 1. On SQL Server 2019 and later SqlBLT reads them from the missing index views at every poll. On SQL Server 2016 and 2017 it reads them from the query plans it fetches. With the setting QPlanLogAttributes of SqlBLT.Collect at 1 (installed by default, 1, but configurable by changing its row of SqlBLT.config_setting) it fetches the plan of every request at every poll. With QPlanLogAttributes at 0 and QPlanSkipStorageOfKnownHashes at 1 it does not fetch again a plan whose query_plan_hash it already holds: a statement may then lack a recommendation that SQL Server holds.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": [
+       "sqltextid",
+       "missing_index_id",
+       "database",
+       "schema",
+       "table",
+       "equality_columns",
+       "inequality_columns",
+       "included_columns",
+       "avg_user_impact",
+       "user_seeks",
+       "user_scans",
+       "avg_total_user_cost",
+       "first_seen",
+       "last_seen",
+       "queries"
+      ]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"sqltextid","type":"integer","description":"The statement the recommendation belongs to."},
+        {"title":"missing_index_id","type":"integer","description":"The id of the recommended index in SqlBLT."},
+        {"title":"database","type":["string","null"],"description":"The database of the table."},
+        {"title":"schema","type":["string","null"],"description":"The schema of the table."},
+        {"title":"table","type":["string","null"],"description":"The table."},
+        {"title":"equality_columns","type":["string","null"],"description":"The columns for equality predicates, as SQL Server lists them."},
+        {"title":"inequality_columns","type":["string","null"],"description":"The columns for inequality predicates, as SQL Server lists them."},
+        {"title":"included_columns","type":["string","null"],"description":"The columns to include, as SQL Server lists them."},
+        {
+         "title": "avg_user_impact",
+         "type": ["number","null"],
+         "description": "SQL Server's estimate of the percentage by which the index would lower the cost of the queries: the largest over the queries."
+        },
+        {"title":"user_seeks","type":["integer","null"],"description":"The seeks the index would have served, summed over the queries."},
+        {"title":"user_scans","type":["integer","null"],"description":"The scans the index would have served, summed over the queries."},
+        {"title":"avg_total_user_cost","type":["number","null"],"description":"SQL Server's average cost of the queries the index would lower: the largest over the queries."},
+        {
+         "title": "first_seen",
+         "type": ["string","null"],
+         "description": "When SqlBLT first stored the recommendation.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {
+         "title": "last_seen",
+         "type": ["string","null"],
+         "description": "When SqlBLT last stored the recommendation.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {"title":"queries","type":"integer","description":"The number of queries of the statement for which SQL Server recommended the index."}
+       ],
+       "minItems": 15,
+       "maxItems": 15
+      }
+     }
+    }
+   },
+   "TimelineLanes": {
+    "type": "object",
+    "description": "The Timeline report: one row per top blocker and per request blocked under it. A top blocker and its blocked requests form a blocking hierarchy.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": [
+       "rank",
+       "top_request_id",
+       "request_id",
+       "parent_request_id",
+       "depth",
+       "blt",
+       "session_id",
+       "request",
+       "request_start",
+       "first_now",
+       "last_now",
+       "blocked_from",
+       "blocked_to",
+       "polls",
+       "wait_ms",
+       "wait_ms_max",
+       "child_wait_ms",
+       "child_wait_ms_max",
+       "descendants",
+       "segments",
+       "database",
+       "database_first",
+       "databases",
+       "application",
+       "host",
+       "login",
+       "wait_type",
+       "resource_type",
+       "object",
+       "sqltextid",
+       "text_leading"
+      ]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"rank","type":"integer","description":"The rank of the top blocker by its child wait: 1 is the first."},
+        {"title":"top_request_id","type":"integer","description":"The request that is the top blocker of the hierarchy."},
+        {"title":"request_id","type":"integer","description":"The request of this lane, for request."},
+        {"title":"parent_request_id","type":["integer","null"],"description":"The request that blocked this one at its last blocked poll; null for the top blocker."},
+        {"title":"depth","type":"integer","description":"0 for the top blocker; else the number of requests between this one and the top blocker, plus 1."},
+        {"title":"blt","type":"string","description":"T for the top blocker, B for a blocked request."},
+        {"title":"session_id","type":["integer","null"],"description":"The session of the request."},
+        {
+         "title": "request",
+         "type": ["string","null"],
+         "description": "The request as shown: the session id, @, and the start of the request as yyyy-MM-dd HH:mm:ss.fff (? when the start is not known)."
+        },
+        {"title":"request_start","type":["string","null"],"description":"The start of the request.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {
+         "title": "first_now",
+         "type": ["string","null"],
+         "description": "The first poll at which the request was seen, over the whole capture.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {
+         "title": "last_now",
+         "type": ["string","null"],
+         "description": "The last poll at which the request was seen, over the whole capture.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {
+         "title": "blocked_from",
+         "type": "string",
+         "description": "The first poll of the range at which the request was in this hierarchy.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {
+         "title": "blocked_to",
+         "type": "string",
+         "description": "The last poll of the range at which the request was in this hierarchy.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {"title":"polls","type":"integer","description":"The polls of the range at which the request was in this hierarchy."},
+        {"title":"wait_ms","type":["integer","null"],"description":"The wait of the request within those poll windows, in milliseconds."},
+        {"title":"wait_ms_max","type":["integer","null"],"description":"The largest wait time of the request sampled at those polls, in milliseconds."},
+        {"title":"child_wait_ms","type":["integer","null"],"description":"The wait, within those poll windows, of the requests blocked under this one, in milliseconds."},
+        {"title":"child_wait_ms_max","type":["integer","null"],"description":"The largest child wait sampled at one of those polls, in milliseconds."},
+        {"title":"descendants","type":["integer","null"],"description":"For the top blocker: the distinct requests blocked under it. Null for a blocked request."},
+        {"title":"segments","type":"integer","description":"The segments of this lane in segments."},
+        {"title":"database","type":["string","null"],"description":"The database of the request at its last poll in the hierarchy."},
+        {"title":"database_first","type":["string","null"],"description":"The database of the request at its first poll in the hierarchy."},
+        {"title":"databases","type":"integer","description":"The distinct databases of the request over its polls in the hierarchy."},
+        {"title":"application","type":["string","null"],"description":"The application (program name) of the session."},
+        {"title":"host","type":["string","null"],"description":"The host of the session."},
+        {"title":"login","type":["string","null"],"description":"The login of the session."},
+        {"title":"wait_type","type":["string","null"],"description":"The wait type of a blocked request at its last blocked poll; null for the top blocker."},
+        {"title":"resource_type","type":["string","null"],"description":"The type of the resource a blocked request waited for; null for the top blocker."},
+        {
+         "title": "object",
+         "type": ["string","null"],
+         "description": "The object a blocked request waited for, as database.schema.object; for a lock on a database, the database alone; for a latch on a page that belongs to no object, the database and the kind of page (for example msdb.boot page); null for the top blocker."
+        },
+        {"title":"sqltextid","type":["integer","null"],"description":"The statement of the request at its last poll in the hierarchy, for text and statement."},
+        {"title":"text_leading","type":["string","null"],"description":"The leading text of that statement."}
+       ],
+       "minItems": 31,
+       "maxItems": 31
+      }
+     }
+    }
+   },
+   "TimelineSegments": {
+    "type": "object",
+    "description": "The runs of consecutive polls at which a lane was in its hierarchy: the bars of the Timeline.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": ["top_request_id","request_id","seg","seg_from","seg_to","seg_end","polls","wait_ms","child_wait_ms","databases","database"]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"top_request_id","type":"integer","description":"The top blocker of the hierarchy."},
+        {"title":"request_id","type":"integer","description":"The request of the lane."},
+        {"title":"seg","type":"integer","description":"The number of the segment within the lane."},
+        {"title":"seg_from","type":"string","description":"The first poll of the segment.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {"title":"seg_to","type":"string","description":"The last poll of the segment.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {
+         "title": "seg_end",
+         "type": ["string","null"],
+         "description": "The end of the segment: the next poll after seg_to.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {"title":"polls","type":"integer","description":"The polls of the segment."},
+        {"title":"wait_ms","type":["integer","null"],"description":"The wait of the request within the poll windows of the segment, in milliseconds."},
+        {"title":"child_wait_ms","type":["integer","null"],"description":"The child wait within the poll windows of the segment, in milliseconds."},
+        {"title":"databases","type":"integer","description":"The distinct databases of the request over the segment."},
+        {"title":"database","type":["string","null"],"description":"The database of the request at the first poll of the segment."}
+       ],
+       "minItems": 11,
+       "maxItems": 11
+      }
+     }
+    }
+   },
+   "TimelineTotals": {
+    "type": "object",
+    "description": "One row: the totals of the Timeline report.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {"type":"array","description":"The names of the columns, in the order of the values of a row.","const":["tops_in_range","tops","lanes","segments","polls","from","to"]},
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"tops_in_range","type":"integer","description":"The top blockers of the range that passed the filters."},
+        {"title":"tops","type":"integer","description":"The top blockers returned."},
+        {"title":"lanes","type":"integer","description":"The lanes returned."},
+        {"title":"segments","type":"integer","description":"The segments returned."},
+        {"title":"polls","type":"integer","description":"The polls of the range at which blocking was captured."},
+        {"title":"from","type":"string","description":"The start of the range.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {"title":"to","type":"string","description":"The end of the range.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"}
+       ],
+       "minItems": 7,
+       "maxItems": 7
+      }
+     }
+    }
+   },
+   "TopXQPlanAttributes": {
+    "type": "object",
+    "description": "The attributes of the query plans of the statements of the top rows, found within the range: the warnings of the query optimizer (which column has no statistics, which conversion affects a plan, which filtered index a parameterised statement cannot use, how many joins have no join predicate) and what else SqlBLT logs of a plan besides its shape. One row per statement, combination of attributes and warning; a combination without a warning is one row with warning null. Ordered by statement, combination and warning. Empty unless the report is split by statement (split.statement true). Absent where the SqlBLT of the database does not store them; SqlBLT stores them only with the setting QPlanLogAttributes of SqlBLT.Collect at 1 (installed by default, 1, but configurable by changing its row of SqlBLT.config_setting). SqlBLT reads them at every poll from the compiled plan of each request: a warning that SQL Server raises only while a statement executes (a spill to tempdb, a memory grant warning) is not in a compiled plan and is not stored.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": [
+       "sqltextid",
+       "qplanid",
+       "qplan_att_id",
+       "first_seen",
+       "last_seen",
+       "use_plan",
+       "plan_guide_db",
+       "plan_guide_name",
+       "non_parallel_plan_reason",
+       "ce_model_version",
+       "optm_early_abort_reason",
+       "warning",
+       "convert_issue",
+       "to_type",
+       "database",
+       "schema",
+       "table",
+       "column",
+       "index",
+       "expression",
+       "joins"
+      ]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"sqltextid","type":"integer","description":"The statement whose request had the plan."},
+        {"title":"qplanid","type":"integer","description":"The query plan, for plan."},
+        {
+         "title": "qplan_att_id",
+         "type": "integer",
+         "description": "The combination of attributes: one plan may have several over time. Every row of a combination repeats the columns up to optm_early_abort_reason."
+        },
+        {
+         "title": "first_seen",
+         "type": "string",
+         "description": "The first poll at which a request captured had the statement with this combination.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {"title":"last_seen","type":"string","description":"The last poll at which one had.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {"title":"use_plan","type":["boolean","null"],"description":"true: the plan is forced (a USE PLAN hint, a plan guide or Query Store). null: the plan does not say."},
+        {"title":"plan_guide_db","type":["string","null"],"description":"The database of the plan guide applied."},
+        {"title":"plan_guide_name","type":["string","null"],"description":"The plan guide applied."},
+        {
+         "title": "non_parallel_plan_reason",
+         "type": ["string","null"],
+         "description": "Why the plan is serial, as SQL Server states it (for example MaxDOPSetToOne); null where SQL Server gives no reason."
+        },
+        {"title":"ce_model_version","type":["integer","null"],"description":"The cardinality estimation model the plan was compiled with (70 is the legacy estimator)."},
+        {
+         "title": "optm_early_abort_reason",
+         "type": ["string","null"],
+         "description": "Why the optimization ended early: TimeOut or MemoryLimitExceeded (the plan may be poor for it), or GoodEnoughPlanFound."
+        },
+        {
+         "title": "warning",
+         "type": ["string","null"],
+         "description": "The warning of the query optimizer this row holds: PlanAffectingConvert, ColumnsWithNoStatistics, UnmatchedIndexes or NoJoinPredicate. null: the combination has no warning, and this is its only row."
+        },
+        {
+         "title": "convert_issue",
+         "type": ["string","null"],
+         "description": "PlanAffectingConvert: Seek Plan (the conversion kept SQL Server from an index seek) or Cardinality Estimate (it may have affected the row estimate; SQL Server raises this one also for conversions that cannot change the plan, so alone it is weak evidence)."
+        },
+        {"title":"to_type","type":["string","null"],"description":"PlanAffectingConvert: the data type converted to."},
+        {"title":"database","type":["string","null"],"description":"The database of the column or index the warning names."},
+        {"title":"schema","type":["string","null"],"description":"Its schema."},
+        {"title":"table","type":["string","null"],"description":"Its table or view."},
+        {
+         "title": "column",
+         "type": ["string","null"],
+         "description": "PlanAffectingConvert: the column converted, where the expression converts one. ColumnsWithNoStatistics: the column the optimizer had no statistics for."
+        },
+        {"title":"index","type":["string","null"],"description":"UnmatchedIndexes: the filtered index that the statement, being parameterised, cannot use."},
+        {
+         "title": "expression",
+         "type": ["string","null"],
+         "description": "PlanAffectingConvert: the conversion as SQL Server states it, its literals replaced; the first 400 characters."
+        },
+        {"title":"joins","type":["integer","null"],"description":"NoJoinPredicate: the number of joins of the plan without a join predicate."}
+       ],
+       "minItems": 21,
+       "maxItems": 21
+      }
+     }
+    }
+   },
+   "TimelineQPlanAttributes": {
+    "type": "object",
+    "description": "The attributes of the query plans of the requests of the lanes: for a plan the request had at a poll of the range at which it was blocked or a top blocker. One row per request, statement, combination of attributes and warning; a combination without a warning is one row with warning null. Absent where the SqlBLT of the database does not store them; SqlBLT stores them only with the setting QPlanLogAttributes of SqlBLT.Collect at 1 (installed by default, 1, but configurable by changing its row of SqlBLT.config_setting). SqlBLT reads them at every poll from the compiled plan of each request: a warning that SQL Server raises only while a statement executes (a spill to tempdb, a memory grant warning) is not in a compiled plan and is not stored.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": [
+       "request_id",
+       "sqltextid",
+       "qplanid",
+       "qplan_att_id",
+       "first_seen",
+       "last_seen",
+       "use_plan",
+       "plan_guide_db",
+       "plan_guide_name",
+       "non_parallel_plan_reason",
+       "ce_model_version",
+       "optm_early_abort_reason",
+       "warning",
+       "convert_issue",
+       "to_type",
+       "database",
+       "schema",
+       "table",
+       "column",
+       "index",
+       "expression",
+       "joins"
+      ]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"request_id","type":"integer","description":"The request of a lane."},
+        {"title":"sqltextid","type":["integer","null"],"description":"The statement the request ran with the plan."},
+        {"title":"qplanid","type":"integer","description":"The query plan, for plan."},
+        {
+         "title": "qplan_att_id",
+         "type": "integer",
+         "description": "The combination of attributes: one plan may have several over time. Every row of a combination repeats the columns up to optm_early_abort_reason."
+        },
+        {
+         "title": "first_seen",
+         "type": "string",
+         "description": "The first poll of the range at which the request had the statement with this combination.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {"title":"last_seen","type":"string","description":"The last such poll.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {"title":"use_plan","type":["boolean","null"],"description":"true: the plan is forced (a USE PLAN hint, a plan guide or Query Store). null: the plan does not say."},
+        {"title":"plan_guide_db","type":["string","null"],"description":"The database of the plan guide applied."},
+        {"title":"plan_guide_name","type":["string","null"],"description":"The plan guide applied."},
+        {
+         "title": "non_parallel_plan_reason",
+         "type": ["string","null"],
+         "description": "Why the plan is serial, as SQL Server states it (for example MaxDOPSetToOne); null where SQL Server gives no reason."
+        },
+        {"title":"ce_model_version","type":["integer","null"],"description":"The cardinality estimation model the plan was compiled with (70 is the legacy estimator)."},
+        {
+         "title": "optm_early_abort_reason",
+         "type": ["string","null"],
+         "description": "Why the optimization ended early: TimeOut or MemoryLimitExceeded (the plan may be poor for it), or GoodEnoughPlanFound."
+        },
+        {
+         "title": "warning",
+         "type": ["string","null"],
+         "description": "The warning of the query optimizer this row holds: PlanAffectingConvert, ColumnsWithNoStatistics, UnmatchedIndexes or NoJoinPredicate. null: the combination has no warning, and this is its only row."
+        },
+        {
+         "title": "convert_issue",
+         "type": ["string","null"],
+         "description": "PlanAffectingConvert: Seek Plan (the conversion kept SQL Server from an index seek) or Cardinality Estimate (it may have affected the row estimate; SQL Server raises this one also for conversions that cannot change the plan, so alone it is weak evidence)."
+        },
+        {"title":"to_type","type":["string","null"],"description":"PlanAffectingConvert: the data type converted to."},
+        {"title":"database","type":["string","null"],"description":"The database of the column or index the warning names."},
+        {"title":"schema","type":["string","null"],"description":"Its schema."},
+        {"title":"table","type":["string","null"],"description":"Its table or view."},
+        {
+         "title": "column",
+         "type": ["string","null"],
+         "description": "PlanAffectingConvert: the column converted, where the expression converts one. ColumnsWithNoStatistics: the column the optimizer had no statistics for."
+        },
+        {"title":"index","type":["string","null"],"description":"UnmatchedIndexes: the filtered index that the statement, being parameterised, cannot use."},
+        {
+         "title": "expression",
+         "type": ["string","null"],
+         "description": "PlanAffectingConvert: the conversion as SQL Server states it, its literals replaced; the first 400 characters."
+        },
+        {"title":"joins","type":["integer","null"],"description":"NoJoinPredicate: the number of joins of the plan without a join predicate."}
+       ],
+       "minItems": 22,
+       "maxItems": 22
+      }
+     }
+    }
+   },
+   "Warnings": {
+    "type": "object",
+    "description": "The warnings of the query optimizer in the plans of the requests captured, found within the range: one row per warning and object it names. Ordered by warning, then by the number of statements, the greatest first. Absent where the SqlBLT of the database does not store them; SqlBLT stores them only with the setting QPlanLogAttributes of SqlBLT.Collect at 1 (installed by default, 1, but configurable by changing its row of SqlBLT.config_setting). SqlBLT reads them at every poll from the compiled plan of each request: a warning that SQL Server raises only while a statement executes (a spill to tempdb, a memory grant warning) is not in a compiled plan and is not stored.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": ["warning","id","convert_issue","to_type","database","schema","table","column","index","expression","statements","qplans","first_seen","last_seen"]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {
+         "title": "warning",
+         "type": "string",
+         "description": "The warning of the query optimizer: PlanAffectingConvert, ColumnsWithNoStatistics, UnmatchedIndexes or NoJoinPredicate."
+        },
+        {
+         "title": "id",
+         "type": "integer",
+         "description": "The object the warning names, as SqlBLT numbers it within the warning; 0 for NoJoinPredicate. With warning it joins the two result sets."
+        },
+        {
+         "title": "convert_issue",
+         "type": ["string","null"],
+         "description": "PlanAffectingConvert: Seek Plan (the conversion kept SQL Server from an index seek) or Cardinality Estimate (it may have affected the row estimate; SQL Server raises this one also for conversions that cannot change the plan, so alone it is weak evidence)."
+        },
+        {"title":"to_type","type":["string","null"],"description":"PlanAffectingConvert: the data type converted to."},
+        {"title":"database","type":["string","null"],"description":"The database of the column or index the warning names."},
+        {"title":"schema","type":["string","null"],"description":"Its schema."},
+        {"title":"table","type":["string","null"],"description":"Its table or view."},
+        {
+         "title": "column",
+         "type": ["string","null"],
+         "description": "PlanAffectingConvert: the column converted, where the expression converts one. ColumnsWithNoStatistics: the column the optimizer had no statistics for."
+        },
+        {"title":"index","type":["string","null"],"description":"UnmatchedIndexes: the filtered index that the statement, being parameterised, cannot use."},
+        {
+         "title": "expression",
+         "type": ["string","null"],
+         "description": "PlanAffectingConvert: the conversion as SQL Server states it, its literals replaced; the first 400 characters."
+        },
+        {"title":"statements","type":"integer","description":"The statements whose plans had the warning in the range."},
+        {"title":"qplans","type":"integer","description":"The query plans that had it."},
+        {"title":"first_seen","type":"string","description":"The first poll at which a request captured had it.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {"title":"last_seen","type":"string","description":"The last poll at which one had.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"}
+       ],
+       "minItems": 14,
+       "maxItems": 14
+      }
+     }
+    }
+   },
+   "WarningStatements": {
+    "type": "object",
+    "description": "The statements of each warning of warnings, the latest seen first; top rows at most.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": ["warning","id","sqltextid","text_leading","qplans","first_seen","last_seen"]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {
+         "title": "warning",
+         "type": "string",
+         "description": "The warning of the query optimizer: PlanAffectingConvert, ColumnsWithNoStatistics, UnmatchedIndexes or NoJoinPredicate."
+        },
+        {
+         "title": "id",
+         "type": "integer",
+         "description": "The object the warning names, as SqlBLT numbers it within the warning; 0 for NoJoinPredicate. With warning it joins the two result sets."
+        },
+        {"title":"sqltextid","type":"integer","description":"A statement whose plan had the warning, for text and statement."},
+        {"title":"text_leading","type":["string","null"],"description":"The leading text of that statement."},
+        {"title":"qplans","type":"integer","description":"Its query plans that had the warning."},
+        {
+         "title": "first_seen",
+         "type": "string",
+         "description": "The first poll at which a request captured had the statement with the warning.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {"title":"last_seen","type":"string","description":"The last poll at which one had.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"}
+       ],
+       "minItems": 7,
+       "maxItems": 7
+      }
+     }
+    }
+   },
+   "TimelineMissingIndexes": {
+    "type": "object",
+    "description": "The missing index recommendations of SQL Server for the requests of the lanes: for a query the request had at a poll of the range at which it was blocked or a top blocker. Ordered by request and statement, then by avg_user_impact, the greatest first. One row per request and recommendation: a recommendation shared by many requests is repeated for each of them. Absent where the SqlBLT of the database does not store them; SqlBLT stores them only with the setting CaptureMissingIndexes of SqlBLT.Collect at 1. On SQL Server 2019 and later SqlBLT reads them from the missing index views at every poll. On SQL Server 2016 and 2017 it reads them from the query plans it fetches. With the setting QPlanLogAttributes of SqlBLT.Collect at 1 (installed by default, 1, but configurable by changing its row of SqlBLT.config_setting) it fetches the plan of every request at every poll. With QPlanLogAttributes at 0 and QPlanSkipStorageOfKnownHashes at 1 it does not fetch again a plan whose query_plan_hash it already holds: a statement may then lack a recommendation that SQL Server holds.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": [
+       "request_id",
+       "sqltextid",
+       "missing_index_id",
+       "database",
+       "schema",
+       "table",
+       "equality_columns",
+       "inequality_columns",
+       "included_columns",
+       "avg_user_impact",
+       "user_seeks",
+       "user_scans",
+       "avg_total_user_cost",
+       "first_seen",
+       "last_seen",
+       "queries"
+      ]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"request_id","type":"integer","description":"The request of a lane."},
+        {"title":"sqltextid","type":"integer","description":"The statement the recommendation belongs to."},
+        {"title":"missing_index_id","type":"integer","description":"The id of the recommended index in SqlBLT."},
+        {"title":"database","type":["string","null"],"description":"The database of the table."},
+        {"title":"schema","type":["string","null"],"description":"The schema of the table."},
+        {"title":"table","type":["string","null"],"description":"The table."},
+        {"title":"equality_columns","type":["string","null"],"description":"The columns for equality predicates, as SQL Server lists them."},
+        {"title":"inequality_columns","type":["string","null"],"description":"The columns for inequality predicates, as SQL Server lists them."},
+        {"title":"included_columns","type":["string","null"],"description":"The columns to include, as SQL Server lists them."},
+        {
+         "title": "avg_user_impact",
+         "type": ["number","null"],
+         "description": "SQL Server's estimate of the percentage by which the index would lower the cost of the queries: the largest over the queries."
+        },
+        {"title":"user_seeks","type":["integer","null"],"description":"The seeks the index would have served, summed over the queries."},
+        {"title":"user_scans","type":["integer","null"],"description":"The scans the index would have served, summed over the queries."},
+        {"title":"avg_total_user_cost","type":["number","null"],"description":"SQL Server's average cost of the queries the index would lower: the largest over the queries."},
+        {
+         "title": "first_seen",
+         "type": ["string","null"],
+         "description": "When SqlBLT first stored the recommendation.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {
+         "title": "last_seen",
+         "type": ["string","null"],
+         "description": "When SqlBLT last stored the recommendation.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {"title":"queries","type":"integer","description":"The number of queries of the statement for which SQL Server recommended the index."}
+       ],
+       "minItems": 16,
+       "maxItems": 16
+      }
+     }
+    }
+   },
+   "Statement": {
+    "type": "object",
+    "description": "One row: the statement and its totals in the range.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": ["sqltextid","text","text_leading","requests","samples","observed_s","wait_ms","child_wait_ms","child_wait_ms_max","first_hour","last_hour"]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"sqltextid","type":"integer","description":"The statement."},
+        {"title":"text","type":["string","null"],"description":"The text of the statement: its template where SqlBLT parsed it (literals replaced), else the text as captured."},
+        {"title":"text_leading","type":["string","null"],"description":"The leading text of the statement."},
+        {"title":"requests","type":"integer","description":"The distinct requests that ran the statement in the range."},
+        {"title":"samples","type":"integer","description":"The samples: the rows SqlBLT logged for the requests at its polls."},
+        {"title":"observed_s","type":"integer","description":"The time the requests were observed: the sum of the gaps between the polls of their samples, in seconds."},
+        {"title":"wait_ms","type":"integer","description":"The wait of the requests within the poll windows, in milliseconds."},
+        {
+         "title": "child_wait_ms",
+         "type": "integer",
+         "description": "The child wait: the wait, within the poll windows, of the requests blocked under these requests, directly or through other blocked requests, in milliseconds."
+        },
+        {"title":"child_wait_ms_max","type":"integer","description":"The largest child wait sampled at one poll, in milliseconds."},
+        {
+         "title": "first_hour",
+         "type": ["string","null"],
+         "description": "The first hour of the range in which the statement has samples.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {
+         "title": "last_hour",
+         "type": ["string","null"],
+         "description": "The last hour of the range in which the statement has samples.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        }
+       ],
+       "minItems": 11,
+       "maxItems": 11
+      }
+     }
+    }
+   },
+   "StatementRequests": {
+    "type": "object",
+    "description": "The requests that ran the statement in the range, at most top of them, ordered by wait.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": [
+       "request_id",
+       "request",
+       "session_id",
+       "request_start",
+       "first_now",
+       "last_now",
+       "roles",
+       "samples",
+       "observed_s",
+       "wait_ms",
+       "wait_ms_max",
+       "elapsed_ms_max",
+       "child_wait_ms",
+       "child_wait_ms_max",
+       "cpu_ms",
+       "logical_reads",
+       "database",
+       "application",
+       "host",
+       "login"
+      ]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"request_id","type":"integer","description":"The request, for request."},
+        {
+         "title": "request",
+         "type": ["string","null"],
+         "description": "The request as shown: the session id, @, and the start of the request as yyyy-MM-dd HH:mm:ss.fff (? when the start is not known)."
+        },
+        {"title":"session_id","type":["integer","null"],"description":"The session of the request."},
+        {"title":"request_start","type":["string","null"],"description":"The start of the request.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {
+         "title": "first_now",
+         "type": ["string","null"],
+         "description": "The first poll at which the request was seen.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {
+         "title": "last_now",
+         "type": ["string","null"],
+         "description": "The last poll at which the request was seen.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {"title":"roles","type":"string","description":"The roles the request had with this statement in the range: the letters of B blocked, T top blocker, L long running."},
+        {"title":"samples","type":"integer","description":"The samples: the rows SqlBLT logged for the requests at its polls."},
+        {"title":"observed_s","type":"integer","description":"The time the requests were observed: the sum of the gaps between the polls of their samples, in seconds."},
+        {"title":"wait_ms","type":"integer","description":"The wait of the requests within the poll windows, in milliseconds."},
+        {"title":"wait_ms_max","type":"integer","description":"The largest wait time of a request that was sampled, in milliseconds."},
+        {"title":"elapsed_ms_max","type":"integer","description":"The largest elapsed time of a request that was sampled, in milliseconds."},
+        {
+         "title": "child_wait_ms",
+         "type": "integer",
+         "description": "The child wait: the wait, within the poll windows, of the requests blocked under these requests, directly or through other blocked requests, in milliseconds."
+        },
+        {"title":"child_wait_ms_max","type":"integer","description":"The largest child wait sampled at one poll, in milliseconds."},
+        {"title":"cpu_ms","type":"integer","description":"The CPU time the requests used within the poll windows, in milliseconds."},
+        {"title":"logical_reads","type":"integer","description":"The logical reads of the requests within the poll windows."},
+        {"title":"database","type":["string","null"],"description":"The database of the request."},
+        {"title":"application","type":["string","null"],"description":"The application (program name) of the session."},
+        {"title":"host","type":["string","null"],"description":"The host of the session."},
+        {"title":"login","type":["string","null"],"description":"The login of the session."}
+       ],
+       "minItems": 20,
+       "maxItems": 20
+      }
+     }
+    }
+   },
+   "Request": {
+    "type": "object",
+    "description": "One row: the request and its last statement.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": [
+       "request_id",
+       "session_id",
+       "last_req_start_time",
+       "first_now",
+       "last_now",
+       "sqltextid_first",
+       "sqltextid_last",
+       "qplanid_last",
+       "request",
+       "text",
+       "text_leading",
+       "text_first_leading"
+      ]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"request_id","type":"integer","description":"The request."},
+        {"title":"session_id","type":"integer","description":"The session of the request."},
+        {"title":"last_req_start_time","type":["string","null"],"description":"The start of the request.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {
+         "title": "first_now",
+         "type": ["string","null"],
+         "description": "The first poll at which the request was seen.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {
+         "title": "last_now",
+         "type": ["string","null"],
+         "description": "The last poll at which the request was seen.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {"title":"sqltextid_first","type":["integer","null"],"description":"The statement of the request at its first poll."},
+        {"title":"sqltextid_last","type":["integer","null"],"description":"The statement of the request at its last poll."},
+        {"title":"qplanid_last","type":["integer","null"],"description":"The query plan of the request at its last poll, for plan."},
+        {
+         "title": "request",
+         "type": ["string","null"],
+         "description": "The request as shown: the session id, @, and the start of the request as yyyy-MM-dd HH:mm:ss.fff (? when the start is not known)."
+        },
+        {"title":"text","type":["string","null"],"description":"The text of the last statement: its template where SqlBLT parsed it, else the text as captured."},
+        {"title":"text_leading","type":["string","null"],"description":"The leading text of the last statement."},
+        {"title":"text_first_leading","type":["string","null"],"description":"The leading text of the first statement."}
+       ],
+       "minItems": 12,
+       "maxItems": 12
+      }
+     }
+    }
+   },
+   "RequestRoles": {
+    "type": "object",
+    "description": "The totals of the request in each role it had.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": [
+       "blt",
+       "samples",
+       "polls_present",
+       "observed_s",
+       "wait_ms",
+       "wait_ms_max",
+       "elapsed_ms_max",
+       "child_wait_ms",
+       "child_wait_ms_max",
+       "cpu_ms",
+       "logical_reads",
+       "first_hour",
+       "last_hour"
+      ]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"blt","type":"string","description":"The role: B blocked, T top blocker, L long running."},
+        {"title":"samples","type":"integer","description":"The samples: the rows SqlBLT logged for the requests at its polls."},
+        {"title":"polls_present","type":"integer","description":"The polls at which the request was sampled in that role."},
+        {"title":"observed_s","type":"integer","description":"The time the requests were observed: the sum of the gaps between the polls of their samples, in seconds."},
+        {"title":"wait_ms","type":"integer","description":"The wait of the requests within the poll windows, in milliseconds."},
+        {"title":"wait_ms_max","type":"integer","description":"The largest wait time of a request that was sampled, in milliseconds."},
+        {"title":"elapsed_ms_max","type":"integer","description":"The largest elapsed time of a request that was sampled, in milliseconds."},
+        {
+         "title": "child_wait_ms",
+         "type": "integer",
+         "description": "The child wait: the wait, within the poll windows, of the requests blocked under these requests, directly or through other blocked requests, in milliseconds."
+        },
+        {"title":"child_wait_ms_max","type":"integer","description":"The largest child wait sampled at one poll, in milliseconds."},
+        {"title":"cpu_ms","type":"integer","description":"The CPU time the requests used within the poll windows, in milliseconds."},
+        {"title":"logical_reads","type":"integer","description":"The logical reads of the requests within the poll windows."},
+        {
+         "title": "first_hour",
+         "type": ["string","null"],
+         "description": "The first hour in which the request has samples in that role.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {
+         "title": "last_hour",
+         "type": ["string","null"],
+         "description": "The last hour in which the request has samples in that role.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        }
+       ],
+       "minItems": 13,
+       "maxItems": 13
+      }
+     }
+    }
+   },
+   "RequestSamples": {
+    "type": "object",
+    "description": "The samples of the request, poll by poll in time order, while SqlBLT retains them; at most maxSamples.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": [
+       "now",
+       "BLT",
+       "session_id",
+       "blocked",
+       "topblock",
+       "status",
+       "session_status",
+       "command",
+       "wait_type",
+       "wait_time_ms",
+       "req_wait_ms_inc",
+       "elapsed_ms",
+       "child_wait_ms",
+       "child_wait_ms_inc",
+       "database",
+       "application",
+       "host",
+       "login",
+       "resource_type",
+       "object",
+       "open_trans",
+       "req_cpu_ms_inc",
+       "req_logical_reads_inc",
+       "req_phys_reads_inc",
+       "req_writes_inc",
+       "sqltextid",
+       "qplanid",
+       "text_leading",
+       "window_ms"
+      ]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"now","type":"string","description":"The poll.","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"},
+        {"title":"BLT","type":"string","description":"The role of the request at the poll: B blocked, T top blocker, L long running."},
+        {"title":"session_id","type":"integer","description":"The session."},
+        {"title":"blocked","type":["integer","null"],"description":"The session that blocked this one at the poll."},
+        {"title":"topblock","type":["integer","null"],"description":"The session of the top blocker of its blocking chain at the poll."},
+        {"title":"status","type":["string","null"],"description":"The status of the request."},
+        {"title":"session_status","type":["string","null"],"description":"The status of the session."},
+        {"title":"command","type":["string","null"],"description":"The command of the request."},
+        {"title":"wait_type","type":["string","null"],"description":"The wait type."},
+        {"title":"wait_time_ms","type":["integer","null"],"description":"The wait time of the request at the poll, in milliseconds."},
+        {"title":"req_wait_ms_inc","type":["integer","null"],"description":"The wait of the request within the poll window, in milliseconds."},
+        {"title":"elapsed_ms","type":["integer","null"],"description":"The elapsed time of the request at the poll, in milliseconds."},
+        {
+         "title": "child_wait_ms",
+         "type": ["integer","null"],
+         "description": "The sum of the wait times, at the poll, of the requests this one blocks, directly or through other blocked requests, in milliseconds."
+        },
+        {"title":"child_wait_ms_inc","type":["integer","null"],"description":"The wait of those requests within the poll window, in milliseconds."},
+        {"title":"database","type":["string","null"],"description":"The database of the connection."},
+        {"title":"application","type":["string","null"],"description":"The application (program name) of the session."},
+        {"title":"host","type":["string","null"],"description":"The host of the session."},
+        {"title":"login","type":["string","null"],"description":"The login of the session."},
+        {"title":"resource_type","type":["string","null"],"description":"The type of the resource waited for."},
+        {
+         "title": "object",
+         "type": ["string","null"],
+         "description": "The object waited for, as database.schema.object; for a lock on a database, the database alone; for a latch on a page that belongs to no object, the database and the kind of page."
+        },
+        {"title":"open_trans","type":["integer","null"],"description":"The open transactions of the session."},
+        {"title":"req_cpu_ms_inc","type":["integer","null"],"description":"The CPU time the request used within the poll window, in milliseconds."},
+        {"title":"req_logical_reads_inc","type":["integer","null"],"description":"The logical reads of the request within the poll window."},
+        {"title":"req_phys_reads_inc","type":["integer","null"],"description":"The physical reads of the request within the poll window."},
+        {"title":"req_writes_inc","type":["integer","null"],"description":"The writes of the request within the poll window."},
+        {"title":"sqltextid","type":["integer","null"],"description":"The statement of the request at the poll, for text."},
+        {"title":"qplanid","type":["integer","null"],"description":"The query plan of the request at the poll, for plan."},
+        {"title":"text_leading","type":["string","null"],"description":"The leading text of that statement."},
+        {"title":"window_ms","type":["integer","null"],"description":"The poll window: the milliseconds since the previous poll."}
+       ],
+       "minItems": 29,
+       "maxItems": 29
+      }
+     }
+    }
+   },
+   "Text": {
+    "type": "object",
+    "description": "One row: the text of the statement.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {"type":"array","description":"The names of the columns, in the order of the values of a row.","const":["sqltextid","text","text_leading","source"]},
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"sqltextid","type":"integer","description":"The statement."},
+        {"title":"text","type":["string","null"],"description":"The text: the template where SqlBLT parsed the statement (literals replaced), else the text as captured."},
+        {"title":"text_leading","type":["string","null"],"description":"The leading text of the statement."},
+        {"title":"source","type":"string","description":"template or raw: which of the two text holds."}
+       ],
+       "minItems": 4,
+       "maxItems": 4
+      }
+     }
+    }
+   },
+   "Plan": {
+    "type": "object",
+    "description": "One row: the query plan.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {"type":"array","description":"The names of the columns, in the order of the values of a row.","const":["qplanid","source","plan_xml"]},
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"qplanid","type":"integer","description":"The query plan."},
+        {
+         "title": "source",
+         "type": "string",
+         "description": "raw: the plan as captured, with its estimates and literal values; template: the parsed plan, with estimates set to 0 and literals masked."
+        },
+        {"title":"plan_xml","type":["string","null"],"description":"The showplan XML."}
+       ],
+       "minItems": 3,
+       "maxItems": 3
+      }
+     }
+    }
+   },
+   "Metrics": {
+    "type": "object",
+    "description": "The dictionary of the metrics SqlBLT samples.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": ["metric_id","name","category","kind","unit","per_database","enabled","shown","sort_order","description"]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"metric_id","type":"integer","description":"The metric: the m of a key."},
+        {"title":"name","type":"string","description":"The name of the metric."},
+        {"title":"category","type":["string","null"],"description":"The category of the metric."},
+        {"title":"kind","type":"string","description":"G gauge, D delta or A average: how the series of the metric is read (see series)."},
+        {"title":"unit","type":["string","null"],"description":"The unit of the metric."},
+        {"title":"per_database","type":"boolean","description":"The metric is sampled per database: its series has one scope per database."},
+        {"title":"enabled","type":"boolean","description":"The metric is collected."},
+        {"title":"shown","type":"boolean","description":"The metric is in the default band of the Portal."},
+        {"title":"sort_order","type":["integer","null"],"description":"The order of the metric in the Portal."},
+        {"title":"description","type":["string","null"],"description":"What the metric measures."}
+       ],
+       "minItems": 10,
+       "maxItems": 10
+      }
+     }
+    }
+   },
+   "MetricScopes": {
+    "type": "object",
+    "description": "The scopes of the metrics that are sampled per database.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {"type":"array","description":"The names of the columns, in the order of the values of a row.","const":["scope_id","name"]},
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [{"title":"scope_id","type":"integer","description":"The scope: the s of a key."},{"title":"name","type":"string","description":"The database."}],
+       "minItems": 2,
+       "maxItems": 2
+      }
+     }
+    }
+   },
+   "MetricSeries": {
+    "type": "object",
+    "description": "The series of the keys asked for, per time bucket of the grain; empty without keys or without a range.",
+    "required": ["cols","rows"],
+    "properties": {
+     "cols": {
+      "type": "array",
+      "description": "The names of the columns, in the order of the values of a row.",
+      "const": ["metric_id","scope_id","t","samples","seconds","value_sum","value_min","value_max"]
+     },
+     "rows": {
+      "type": "array",
+      "description": "One array per row: the values in the order of cols.",
+      "items": {
+       "type": "array",
+       "prefixItems": [
+        {"title":"metric_id","type":"integer","description":"The metric."},
+        {"title":"scope_id","type":"integer","description":"The scope asked for; -1: every scope of the metric summed."},
+        {
+         "title": "t",
+         "type": "string",
+         "description": "The time bucket: the poll at the grain base, else the start of the minute, hour or day.",
+         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}$"
+        },
+        {"title":"samples","type":"integer","description":"The samples in the bucket."},
+        {"title":"seconds","type":["integer","null"],"description":"The seconds the samples of the bucket cover."},
+        {
+         "title": "value_sum",
+         "type": ["number","null"],
+         "description": "The sum of the sampled values. For a delta (kind D) the rate per second is value_sum / seconds; for a gauge or an average (kinds G and A) the mean is value_sum / samples."
+        },
+        {"title":"value_min","type":["number","null"],"description":"The least sampled value."},
+        {"title":"value_max","type":["number","null"],"description":"The greatest sampled value."}
+       ],
+       "minItems": 8,
+       "maxItems": 8
+      }
+     }
+    }
+   },
+   "Error": {
+    "type": "object",
+    "required": ["error"],
+    "properties": {
+     "error": {"type":"string","description":"The message."},
+     "credential": {"type":"boolean","description":"connect: SQL Server refused the login or its password."},
+     "key": {"type":"boolean","description":"The direct app: the key was not presented, or is not the key of this direct app."}
+    }
+   },
+   "Version": {
+    "type": "object",
+    "properties": {
+     "app": {"type":"string","description":"The version of the server."},
+     "script": {"type":"string","description":"The SqlBLT version whose report procedures the server needs."},
+     "hosted": {"type":"boolean","description":"false: the direct app. true: a hosted server."},
+     "impersonate": {"type":"boolean","description":"Hosted: auth windows connects to SQL Server as the Windows account of the caller."},
+     "windows_account": {
+      "type": ["string","null"],
+      "description": "Present on a server hosted with OpenID Connect where impersonate is true: the Active Directory account, by its user principal name, as which auth windows connects for this caller; null when the identity provider names no such account for the caller, who then connects with auth sql or auth service."
+     },
+     "iis": {"type":"boolean"},
+     "service": {"type":"boolean"},
+     "service_connections": {"type":"integer","description":"The service connections the server lists."},
+     "group": {"type":["string","null"],"description":"The Windows group the callers must belong to."},
+     "user": {"type":["string","null"],"description":"The caller, as the server knows it."},
+     "auth": {"type":"string","enum":["","windows","oidc"],"description":"How callers are authenticated: empty in the direct app (the key), windows, or oidc (OpenID Connect)."},
+     "published": {"type":"boolean","description":"The server is published under a public address."},
+     "remember": {"type":"boolean","description":"connect accepts remember and remembered."}
+    }
+   },
+   "ConnectRequest": {
+    "type": "object",
+    "examples": [{"server":"SQLPROD01","auth":"windows"},{"server":"SQLPROD01","auth":"sql","user":"blt_reader","password":"..."}],
+    "properties": {
+     "server": {"type":"string","description":"The server name: an instance name, host\\instance or host,port. Without it the local instance of the server.","default":"."},
+     "auth": {
+      "type": "string",
+      "enum": ["windows","sql","service"],
+      "default": "windows",
+      "description": "windows: as the Windows account of the caller (the direct app: the user who runs it; hosted: only where version.impersonate is true, and with OpenID Connect as the Active Directory account of version.windows_account). sql: as a SQL login, with user and password. service: as the account of the server, for the instances service lists."
+     },
+     "user": {"type":"string","description":"auth sql: the login."},
+     "password": {"type":"string","description":"auth sql: the password. It is held in the memory of the server for the connection only."},
+     "remember": {"type":"boolean","description":"auth sql: the answer also returns the password sealed by the server, for the caller to keep."},
+     "remembered": {"type":"string","description":"auth sql: a sealed password, in place of password."}
+    }
+   },
+   "ReportRequest": {
+    "type": "object",
+    "required": ["from","to"],
+    "examples": [
+     {"from":"2026-11-24T00:00:00.000","to":"2026-11-24T23:59:59.000"},
+     {
+      "from": "2026-11-24T00:00:00.000",
+      "to": "2026-11-24T23:59:59.000",
+      "top": 5,
+      "blt": "B",
+      "split": {"statement":true,"blt":false,"database":true},
+      "filters": {"databases":{"ids":[12],"exclude":false}}
+     },
+     {"from":"2026-11-24T00:00:00.000","to":"2026-11-24T23:59:59.000","filters":{"statementText":[{"text":"BACKUP ","op":"starts","exclude":true}]}}
+    ],
+    "properties": {
+     "from": {
+      "type": "string",
+      "description": "The start of the range. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "to": {
+      "type": "string",
+      "description": "The end of the range. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "grain": {
+      "type": "string",
+      "enum": ["minute","hour","day"],
+      "default": "hour",
+      "description": "The time buckets of series, and the aggregate the report reads. The buckets are read whole: see the operation."
+     },
+     "top": {"type":"integer","default":10,"minimum":1,"maximum":1000,"description":"The number of rows."},
+     "measure": {
+      "type": "string",
+      "enum": ["wait","elapsed","child"],
+      "default": "wait",
+      "description": "What is ranked: wait (the wait of the requests), elapsed (the time they were observed) or child (the wait of the requests blocked under them); all in milliseconds."
+     },
+     "aggregate": {
+      "type": "string",
+      "enum": ["total","avg","min","max"],
+      "default": "total",
+      "description": "The rows are ordered by the total of the measure, or by its average, least or greatest per request."
+     },
+     "descending": {"type":"boolean","default":true},
+     "blt": {
+      "type": "string",
+      "default": "BTL",
+      "description": "The roles kept: the letters of B blocked, T top blocker, L long running. \"B\" alone ranks what was blocked; \"T\" alone ranks the top blockers (use measure child); \"L\" alone ranks the long running requests (use measure elapsed)."
+     },
+     "split": {
+      "type": "object",
+      "description": "The dimensions a row is grouped by. By default: statement and role.",
+      "properties": {
+       "statement": {"type":"boolean","default":true},
+       "blt": {"type":"boolean","default":true},
+       "database": {"type":"boolean","default":false},
+       "application": {"type":"boolean","default":false},
+       "host": {"type":"boolean","default":false},
+       "login": {"type":"boolean","default":false},
+       "waitType": {"type":"boolean","default":false},
+       "resourceType": {"type":"boolean","default":false}
+      }
+     },
+     "filters": {
+      "type": "object",
+      "description": "The filters: lists of ids, each with an exclude flag, and statementText, on the text of the statement.",
+      "properties": {
+       "statements": {
+        "type": "object",
+        "description": "By statement (sqltextid).",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "databases": {
+        "type": "object",
+        "description": "By database.",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "applications": {
+        "type": "object",
+        "description": "By application.",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "hosts": {
+        "type": "object",
+        "description": "By host.",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "logins": {
+        "type": "object",
+        "description": "By login.",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "waitTypes": {
+        "type": "object",
+        "description": "By wait type.",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "resourceTypes": {
+        "type": "object",
+        "description": "By resource type.",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "statementText": {
+        "type": "array",
+        "maxItems": 10,
+        "description": "Filters on the text of the statement: up to ten, all of which must hold (they are joined by AND, with each other and with statements). Each is a text found at the start of, within or at the end of the statement's text; exclude true leaves out the statements it matches. The comparison ignores case, takes a line break or a tab for a space and, at the start and the end, ignores spaces. The top is taken after the filters, so the number of rows asked for is kept. The database needs SqlBLT 20261128.1.1 or later (sqlblt_version of open and state): an earlier one answers 400 with that reason.",
+        "items": {
+         "type": "object",
+         "required": ["text"],
+         "properties": {
+          "text": {"type":"string","maxLength":200,"description":"The text looked for, as it is written: % and _ are no wildcards. A filter without a text is none.","examples":["BACKUP "]},
+          "op": {
+           "type": "string",
+           "enum": ["starts","contains","ends"],
+           "default": "contains",
+           "description": "Where the text is looked for: at the start of the statement, anywhere in it, or at its end."
+          },
+          "exclude": {"type":"boolean","default":false,"description":"true: the statements that match are left out."}
+         }
+        }
+       }
+      }
+     },
+     "hours": {
+      "type": "object",
+      "description": "A filter by hour of day, on the start of the time bucket; ignored at the grain day.",
+      "properties": {
+       "mode": {"type":"string","enum":["all","include","exclude"],"default":"all"},
+       "from": {"type":"string","description":"HH:mm","examples":["08:00"]},
+       "to": {"type":"string","description":"HH:mm; a range may pass midnight.","examples":["18:00"]}
+      }
+     },
+     "weekdays": {"type":"integer","default":127,"description":"The weekdays kept, as a sum: 1 Sunday, 2 Monday, 4 Tuesday, 8 Wednesday, 16 Thursday, 32 Friday, 64 Saturday."}
+    }
+   },
+   "HierarchiesRequest": {
+    "type": "object",
+    "required": ["from","to"],
+    "examples": [{"from":"2026-11-24T00:00:00.000","to":"2026-11-24T23:59:59.000","top":5}],
+    "properties": {
+     "from": {
+      "type": "string",
+      "description": "The start of the range. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "to": {
+      "type": "string",
+      "description": "The end of the range. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "top": {"type":"integer","default":10,"minimum":1,"maximum":1000,"description":"The number of top blockers."},
+     "filters": {
+      "type": "object",
+      "description": "The filters, applied to the top blockers.",
+      "properties": {
+       "statements": {
+        "type": "object",
+        "description": "By statement (sqltextid).",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "databases": {
+        "type": "object",
+        "description": "By database.",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "applications": {
+        "type": "object",
+        "description": "By application.",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "hosts": {
+        "type": "object",
+        "description": "By host.",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "logins": {
+        "type": "object",
+        "description": "By login.",
+        "properties": {
+         "ids": {"type":"array","items":{"type":"integer"},"description":"The ids, as names returns them (statements: sqltextids). An empty list is no filter."},
+         "exclude": {"type":"boolean","default":false,"description":"true: every value but these."}
+        }
+       },
+       "statementText": {
+        "type": "array",
+        "maxItems": 10,
+        "description": "Filters on the text of the statement of the top blocker: up to ten, all of which must hold (they are joined by AND, with each other and with statements). Each is a text found at the start of, within or at the end of the statement's text; exclude true leaves out the statements it matches. The comparison ignores case, takes a line break or a tab for a space and, at the start and the end, ignores spaces. The top is taken after the filters, so the number of rows asked for is kept. The database needs SqlBLT 20261128.1.1 or later (sqlblt_version of open and state): an earlier one answers 400 with that reason.",
+        "items": {
+         "type": "object",
+         "required": ["text"],
+         "properties": {
+          "text": {"type":"string","maxLength":200,"description":"The text looked for, as it is written: % and _ are no wildcards. A filter without a text is none.","examples":["BACKUP "]},
+          "op": {
+           "type": "string",
+           "enum": ["starts","contains","ends"],
+           "default": "contains",
+           "description": "Where the text is looked for: at the start of the statement, anywhere in it, or at its end."
+          },
+          "exclude": {"type":"boolean","default":false,"description":"true: the statements that match are left out."}
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "MetricsRequest": {
+    "type": "object",
+    "examples": [{},{"from":"2026-11-24T08:00:00.000","to":"2026-11-24T09:00:00.000","grain":"minute","keys":[{"m":1},{"m":40,"s":7}]}],
+    "properties": {
+     "from": {
+      "type": "string",
+      "description": "The start of the range. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "to": {
+      "type": "string",
+      "description": "The end of the range. A time of the clock of the SQL Server instance, as yyyy-MM-ddTHH:mm:ss.fff, without a time zone.",
+      "examples": ["2026-11-24T08:00:00.000"]
+     },
+     "grain": {"type":"string","enum":["base","minute","hour","day"],"default":"minute","description":"base: the samples as collected; else their aggregates."},
+     "keys": {
+      "type": "array",
+      "description": "The series asked for.",
+      "items": {
+       "type": "object",
+       "required": ["m"],
+       "properties": {
+        "m": {"type":"integer","description":"metric_id of the dictionary."},
+        "s": {"type":"integer","default":-1,"description":"scope_id of scopes, for a metric sampled per database; -1: every scope summed."}
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}
